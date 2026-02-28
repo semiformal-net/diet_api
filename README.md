@@ -27,7 +27,9 @@ The amount of each food in the diet (some values may be zero). For example,
 ```
 {
  "food_amounts":[1.48297,0.07821,3.52415,0.12568,5.43694,7.93208],
- "food_ids":[17428,16124,43019,17195,11965,11281]
+ "food_ids":[17428,16124,43019,17195,11965,11281],
+ "objective_value": 1417.4621,
+ "feasible": true
 }
 ```
 

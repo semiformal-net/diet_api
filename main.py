@@ -27,7 +27,6 @@ def find_diet():
         {
             "food_ids": result.food_ids,
             "food_amounts": result.food_amounts,
-            "solver": result.solver,
             "objective_value": result.objective_value,
             "feasible": result.feasible,
             "timings": result.timings,

@@ -10,18 +10,15 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy
 import pandas
-from cvxopt import glpk, matrix, solvers
+from cvxopt import matrix, solvers
 from deap import algorithms, base, creator, tools
 
 solvers.options["show_progress"] = False
 solvers.options["glpk"] = {"msg_lev": "GLP_MSG_OFF"}
-glpk.options["msg_lev"] = "GLP_MSG_OFF"
 
-DEFAULT_SOLVER = "ga"
 INFEASIBLE_FITNESS = 9e9
 DEFAULT_LIMIT = 1e10
-MAX_MILP_CANDIDATES = 96
-MAX_GREEDY_CANDIDATES = 160
+MAX_GA_CANDIDATES = 128
 
 
 @dataclass(frozen=True)
@@ -30,12 +27,10 @@ class SolverRequest:
     exclude_food_ids: Tuple[int, ...]
     metric_nutrients: Tuple[int, ...]
     metric_weights: Tuple[float, ...]
-    solver: str = DEFAULT_SOLVER
 
 
 @dataclass
 class SolveResult:
-    solver: str
     food_ids: List[int]
     food_amounts: List[float]
     objective_value: float
@@ -268,7 +263,6 @@ def parse_request(data: dict) -> SolverRequest:
         exclude_food_ids=tuple(sorted({int(value) for value in data["exclude_food_ids"]})),
         metric_nutrients=metric_nutrients,
         metric_weights=metric_weights,
-        solver=str(data.get("solver", DEFAULT_SOLVER)).lower(),
     )
 
 
@@ -278,16 +272,8 @@ def solve_diet(request: SolverRequest) -> SolveResult:
     problem = build_problem(request)
     timings = {"problem_build": time.perf_counter() - problem_start}
 
-    solver_name = request.solver
     solve_start = time.perf_counter()
-    if solver_name == "ga":
-        result = solve_with_ga(problem)
-    elif solver_name in {"greedy", "local_search"}:
-        result = solve_with_greedy_local_search(problem)
-    elif solver_name == "milp":
-        result = solve_with_milp(problem)
-    else:
-        raise ValueError(f"unknown solver: {solver_name}")
+    result = solve_with_ga(problem)
     timings["solve"] = time.perf_counter() - solve_start
     timings["total"] = time.perf_counter() - total_start
     result.timings = timings
@@ -296,20 +282,6 @@ def solve_diet(request: SolverRequest) -> SolveResult:
 
 def _canonical_positions(positions: Iterable[int]) -> Tuple[int, ...]:
     return tuple(sorted({int(pos) for pos in positions}))
-
-
-def _food_limit_upper_bounds(problem: ProblemData, positions: Sequence[int]) -> numpy.ndarray:
-    finite_limits = numpy.isfinite(problem.limt) & (problem.limt < DEFAULT_LIMIT)
-    finite_limit_values = problem.limt[finite_limits]
-    subset = problem.nutrients[numpy.asarray(positions, dtype=int)][:, finite_limits]
-    bounds = numpy.empty(len(positions), dtype="float64")
-    for idx, nutrient_values in enumerate(subset):
-        positive = nutrient_values > 0
-        if positive.any():
-            bounds[idx] = float(numpy.min(finite_limit_values[positive] / nutrient_values[positive]))
-        else:
-            bounds[idx] = 100.0
-    return numpy.clip(bounds, 1.0, 100.0)
 
 
 def solve_lp(problem: ProblemData, positions: Sequence[int], cache: Optional[Dict[Tuple[int, ...], BasketEvaluation]] = None) -> BasketEvaluation:
@@ -348,68 +320,6 @@ def solve_lp(problem: ProblemData, positions: Sequence[int], cache: Optional[Dic
     if cache is not None:
         cache[key] = result
     return result
-
-
-def solve_relaxed_lp(problem: ProblemData, positions: Sequence[int], cache: Optional[Dict[Tuple[int, ...], float]] = None) -> float:
-    key = _canonical_positions(positions)
-    if not key:
-        return INFEASIBLE_FITNESS
-    if cache is not None and key in cache:
-        return cache[key]
-
-    subset = problem.nutrients[numpy.asarray(key, dtype=int)]
-    req_mask = problem.reqd > 0
-    lim_mask = numpy.isfinite(problem.limt) & (problem.limt < DEFAULT_LIMIT)
-    req_indices = numpy.where(req_mask)[0]
-    lim_indices = numpy.where(lim_mask)[0]
-
-    slack_count = len(req_indices) + len(lim_indices)
-    total_vars = len(key) + slack_count
-    objective = numpy.zeros(total_vars, dtype="float64")
-    objective[: len(key)] = problem.objective_coeffs[numpy.asarray(key, dtype=int)]
-
-    req_weights = 1000.0 / numpy.maximum(problem.reqd[req_indices], 1.0)
-    lim_weights = 1000.0 / numpy.maximum(problem.limt[lim_indices], 1.0)
-    objective[len(key) : len(key) + len(req_indices)] = req_weights
-    objective[len(key) + len(req_indices) :] = lim_weights
-
-    rows = []
-    rhs = []
-
-    if len(req_indices) > 0:
-        req_rows = numpy.zeros((len(req_indices), total_vars), dtype="float64")
-        req_rows[:, : len(key)] = -subset[:, req_indices].transpose()
-        for offset, _ in enumerate(req_indices):
-            req_rows[offset, len(key) + offset] = -1.0
-        rows.extend(req_rows)
-        rhs.extend((-problem.reqd[req_indices]).tolist())
-
-    if len(lim_indices) > 0:
-        lim_rows = numpy.zeros((len(lim_indices), total_vars), dtype="float64")
-        lim_rows[:, : len(key)] = subset[:, lim_indices].transpose()
-        for offset, _ in enumerate(lim_indices):
-            lim_rows[offset, len(key) + len(req_indices) + offset] = -1.0
-        rows.extend(lim_rows)
-        rhs.extend(problem.limt[lim_indices].tolist())
-
-    nonnegative_rows = -numpy.eye(total_vars, dtype="float64")
-    rows.extend(nonnegative_rows)
-    rhs.extend([0.0] * total_vars)
-
-    try:
-        solution = solvers.lp(matrix(objective), matrix(numpy.asarray(rows, dtype="float64")), matrix(numpy.asarray(rhs, dtype="float64")), solver="glpk")
-    except Exception:
-        value = INFEASIBLE_FITNESS
-    else:
-        if solution["status"] != "optimal":
-            value = INFEASIBLE_FITNESS
-        else:
-            values = numpy.asarray(solution["x"], dtype="float64").reshape(-1)
-            value = float(objective.dot(values))
-
-    if cache is not None:
-        cache[key] = value
-    return value
 
 
 def heuristic_scores(problem: ProblemData) -> numpy.ndarray:
@@ -473,6 +383,71 @@ def candidate_subset(problem: ProblemData, limit: int) -> numpy.ndarray:
     return numpy.asarray(selected[:limit], dtype=int)
 
 
+def _build_local_complement_graph(problem: ProblemData, shortlist: Sequence[int], top_k: int = 12) -> Dict[int, List[int]]:
+    shortlist = numpy.asarray(shortlist, dtype=int)
+    req_mask = problem.reqd > 0
+    lim_mask = numpy.isfinite(problem.limt) & (problem.limt < DEFAULT_LIMIT)
+    req_matrix = numpy.zeros((len(shortlist), 0), dtype="float64")
+    lim_matrix = numpy.zeros((len(shortlist), 0), dtype="float64")
+    if req_mask.any():
+        req_matrix = numpy.clip(problem.nutrients[shortlist][:, req_mask] / numpy.maximum(problem.reqd[req_mask], 1e-9), 0.0, 1.0)
+    if lim_mask.any():
+        lim_matrix = problem.nutrients[shortlist][:, lim_mask] / numpy.maximum(problem.limt[lim_mask], 1e-9)
+
+    graph: Dict[int, List[int]] = {}
+    for idx, position in enumerate(shortlist.tolist()):
+        scores = []
+        deficits = 1.0 - req_matrix[idx] if req_matrix.size else numpy.zeros(0, dtype="float64")
+        base_req = req_matrix[idx] if req_matrix.size else numpy.zeros(0, dtype="float64")
+        base_lim = lim_matrix[idx] if lim_matrix.size else numpy.zeros(0, dtype="float64")
+        for jdx, neighbor in enumerate(shortlist.tolist()):
+            if idx == jdx:
+                continue
+            complement = float(deficits.dot(req_matrix[jdx])) if req_matrix.size else 0.0
+            overlap = float(base_req.dot(req_matrix[jdx])) if req_matrix.size else 0.0
+            limit_conflict = float(base_lim.dot(lim_matrix[jdx])) if lim_matrix.size else 0.0
+            objective_penalty = float(max(problem.objective_coeffs[neighbor], 0.0))
+            score = complement - 0.35 * overlap - 0.1 * limit_conflict - 0.01 * objective_penalty
+            scores.append((score, neighbor))
+        scores.sort(key=lambda item: item[0], reverse=True)
+        graph[position] = [neighbor for _, neighbor in scores[:top_k]]
+    return graph
+
+
+def _basket_totals(problem: ProblemData, positions: Sequence[int]) -> numpy.ndarray:
+    if not positions:
+        return numpy.zeros(problem.nutrients.shape[1], dtype="float64")
+    return problem.nutrients[numpy.asarray(positions, dtype=int)].sum(axis=0)
+
+
+def _rank_candidate_additions(problem: ProblemData, positions: Sequence[int], pool: Sequence[int], limit: int) -> List[int]:
+    totals = _basket_totals(problem, positions)
+    deficits = numpy.clip(problem.reqd - totals, 0.0, None)
+    limit_slack = numpy.clip(problem.limt - totals, 0.0, None)
+    req_mask = problem.reqd > 0
+    lim_mask = numpy.isfinite(problem.limt) & (problem.limt < DEFAULT_LIMIT)
+    existing = set(int(value) for value in positions)
+    scored: List[Tuple[float, int]] = []
+
+    for candidate in pool:
+        candidate = int(candidate)
+        if candidate in existing:
+            continue
+        row = problem.nutrients[candidate]
+        benefit = 0.0
+        if req_mask.any():
+            benefit = float(numpy.minimum(deficits[req_mask], row[req_mask]).sum())
+        penalty = 0.0
+        if lim_mask.any():
+            overflow = numpy.clip(row[lim_mask] - limit_slack[lim_mask], 0.0, None)
+            penalty = float(overflow.sum())
+        score = benefit - 2.0 * penalty - 0.02 * float(problem.objective_coeffs[candidate])
+        scored.append((score, candidate))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [candidate for _, candidate in scored[:limit]]
+
+
 def _filtered_cluster_members(problem: ProblemData) -> Dict[int, numpy.ndarray]:
     members: Dict[int, numpy.ndarray] = {}
     for cluster_id in numpy.unique(problem.clusters):
@@ -483,14 +458,48 @@ def _filtered_cluster_members(problem: ProblemData) -> Dict[int, numpy.ndarray]:
 
 
 def _seed_population(problem: ProblemData, population_size: int) -> List[List[int]]:
+    shortlist = candidate_subset(problem, min(max(32, problem.nfoods * 10), problem.nutrients.shape[0]))
+    complement_graph = _build_local_complement_graph(problem, shortlist[: min(64, len(shortlist))], top_k=6)
+    population: List[List[int]] = []
+    seen = set()
+
+    for start in shortlist[: min(10, len(shortlist))].tolist():
+        basket = [int(start)]
+        while len(basket) < problem.nfoods:
+            neighbor_pool = []
+            for selected in basket:
+                neighbor_pool.extend(complement_graph.get(int(selected), []))
+            neighbor_pool.extend(shortlist[: min(20, len(shortlist))].tolist())
+            additions = _rank_candidate_additions(problem, basket, neighbor_pool, 8)
+            next_food = next((int(value) for value in additions if int(value) not in basket), None)
+            if next_food is None:
+                additions = _rank_candidate_additions(problem, basket, shortlist.tolist(), 8)
+                next_food = next((int(value) for value in additions if int(value) not in basket), None)
+            if next_food is None:
+                break
+            basket.append(next_food)
+        if len(basket) == problem.nfoods:
+            key = tuple(basket)
+            if key not in seen:
+                population.append(basket)
+                seen.add(key)
+        if len(population) >= min(12, population_size // 6):
+            break
+
     members = _filtered_cluster_members(problem)
     cluster_ids = list(members)
     if not cluster_ids:
-        return [random.sample(range(problem.nutrients.shape[0]), problem.nfoods) for _ in range(population_size)]
+        while len(population) < population_size:
+            basket = random.sample(range(problem.nutrients.shape[0]), problem.nfoods)
+            key = tuple(basket)
+            if key in seen:
+                continue
+            population.append(basket)
+            seen.add(key)
+        return population
 
-    population = []
     probabilities = [1.0 / len(cluster_ids)] * len(cluster_ids)
-    for _ in range(population_size):
+    while len(population) < population_size:
         counts = numpy.random.multinomial(problem.nfoods, probabilities)
         basket: List[int] = []
         for cluster_index, count in enumerate(counts):
@@ -501,8 +510,59 @@ def _seed_population(problem: ProblemData, population_size: int) -> List[List[in
             basket.extend(numpy.random.choice(positions, count, replace=replace).astype(int).tolist())
         while len(basket) < problem.nfoods:
             basket.append(random.randrange(problem.nutrients.shape[0]))
-        population.append(basket[: problem.nfoods])
+        basket = basket[: problem.nfoods]
+        key = tuple(basket)
+        if key in seen:
+            continue
+        population.append(basket)
+        seen.add(key)
     return population
+
+
+def _build_pruned_candidate_pool(problem: ProblemData, limit: int) -> numpy.ndarray:
+    primary = candidate_subset(problem, min(max(limit, 64), problem.nutrients.shape[0]))
+    seed_positions = primary[: min(32, len(primary))]
+    complement_graph = _build_local_complement_graph(problem, primary[: min(96, len(primary))], top_k=8)
+    selected: List[int] = []
+    seen = set()
+
+    def add(values: Iterable[int], count_limit: Optional[int] = None) -> None:
+        count = 0
+        for value in values:
+            value = int(value)
+            if value in seen:
+                continue
+            selected.append(value)
+            seen.add(value)
+            count += 1
+            if len(selected) >= limit:
+                return
+            if count_limit is not None and count >= count_limit:
+                return
+
+    add(primary[: min(48, len(primary))])
+    for position in seed_positions.tolist():
+        add(complement_graph.get(int(position), []), count_limit=4)
+        if len(selected) >= limit:
+            break
+    if len(selected) < limit:
+        add(primary)
+    return numpy.asarray(selected[:limit], dtype=int)
+
+
+def _subproblem(problem: ProblemData, positions: Sequence[int]) -> ProblemData:
+    positions = numpy.asarray(positions, dtype=int)
+    return ProblemData(
+        nutrients=problem.nutrients[positions],
+        food_ids=problem.food_ids[positions],
+        reqd=problem.reqd,
+        limt=problem.limt,
+        clusters=problem.clusters[positions],
+        objective_coeffs=problem.objective_coeffs[positions],
+        nfoods=problem.nfoods,
+        metric_nutrients=problem.metric_nutrients,
+        metric_weights=problem.metric_weights,
+    )
 
 
 def _ensure_deap_types() -> None:
@@ -515,60 +575,87 @@ def _ensure_deap_types() -> None:
 def solve_with_ga(problem: ProblemData) -> SolveResult:
     _ensure_deap_types()
 
-    population_size = min(max(96, problem.nfoods * 24), 192)
-    generations = 18
-    stagnation_limit = 5
-    toolbox = base.Toolbox()
+    population_size = min(max(84, problem.nfoods * 20), 132)
+    generations = 15
+    stagnation_limit = 4
+    elite_count = min(4, max(2, population_size // 24))
     cache: Dict[Tuple[int, ...], BasketEvaluation] = {}
     eval_count = 0
 
-    def evaluate_individual(individual: Sequence[int]) -> Tuple[float]:
+    def run_ga_over_positions(candidate_positions: numpy.ndarray) -> Tuple[List[int], BasketEvaluation]:
         nonlocal eval_count
-        eval_count += 1
-        return (solve_lp(problem, individual, cache).objective,)
+        reduced_problem = _subproblem(problem, candidate_positions)
+        toolbox = base.Toolbox()
 
-    toolbox.register("attr_foodid", random.randrange, problem.nutrients.shape[0])
-    toolbox.register("individual", tools.initRepeat, creator.DietIndividual, toolbox.attr_foodid, problem.nfoods)
-    toolbox.register("mate", tools.cxTwoPoint)
-    toolbox.register("mutate", tools.mutUniformInt, low=0, up=problem.nutrients.shape[0] - 1, indpb=0.15)
-    toolbox.register("select", tools.selTournament, tournsize=4)
-    toolbox.register("evaluate", evaluate_individual)
+        def evaluate_individual(individual: Sequence[int]) -> Tuple[float]:
+            nonlocal eval_count
+            eval_count += 1
+            actual_positions = candidate_positions[numpy.asarray(individual, dtype=int)]
+            return (solve_lp(problem, actual_positions, cache).objective,)
 
-    population = [creator.DietIndividual(values) for values in _seed_population(problem, population_size)]
-    invalid = [individual for individual in population if not individual.fitness.valid]
-    for individual, fitness in zip(invalid, map(toolbox.evaluate, invalid)):
-        individual.fitness.values = fitness
+        toolbox.register("attr_foodid", random.randrange, reduced_problem.nutrients.shape[0])
+        toolbox.register("individual", tools.initRepeat, creator.DietIndividual, toolbox.attr_foodid, problem.nfoods)
+        toolbox.register("mate", tools.cxTwoPoint)
+        toolbox.register("mutate", tools.mutUniformInt, low=0, up=reduced_problem.nutrients.shape[0] - 1, indpb=0.15)
+        toolbox.register("select", tools.selTournament, tournsize=4)
+        toolbox.register("evaluate", evaluate_individual)
 
-    best = tools.selBest(population, 1)[0]
-    best_score = best.fitness.values[0]
-    stagnation = 0
-
-    for _ in range(generations):
-        offspring = toolbox.select(population, len(population))
-        offspring = list(map(toolbox.clone, offspring))
-        offspring = algorithms.varAnd(offspring, toolbox, cxpb=0.45, mutpb=0.25)
-        invalid = [individual for individual in offspring if not individual.fitness.valid]
+        population = [creator.DietIndividual(values) for values in _seed_population(reduced_problem, population_size)]
+        invalid = [individual for individual in population if not individual.fitness.valid]
         for individual, fitness in zip(invalid, map(toolbox.evaluate, invalid)):
             individual.fitness.values = fitness
-        population = offspring
-        generation_best = tools.selBest(population, 1)[0]
-        generation_score = generation_best.fitness.values[0]
-        if generation_score + 1e-9 < best_score:
-            best = creator.DietIndividual(generation_best)
-            best.fitness.values = generation_best.fitness.values
-            best_score = generation_score
-            stagnation = 0
-        else:
-            stagnation += 1
-            if stagnation >= stagnation_limit:
-                break
 
-    final_eval = solve_lp(problem, best, cache)
-    food_positions = list(_canonical_positions(best))
+        best = tools.selBest(population, 1)[0]
+        best_score = best.fitness.values[0]
+        stagnation = 0
+
+        for _ in range(generations):
+            elites = [toolbox.clone(individual) for individual in tools.selBest(population, elite_count)]
+            offspring = toolbox.select(population, len(population) - elite_count)
+            offspring = list(map(toolbox.clone, offspring))
+            offspring = algorithms.varAnd(offspring, toolbox, cxpb=0.45, mutpb=0.25)
+            invalid = [individual for individual in offspring if not individual.fitness.valid]
+            for individual, fitness in zip(invalid, map(toolbox.evaluate, invalid)):
+                individual.fitness.values = fitness
+            population = elites + offspring
+            generation_best = tools.selBest(population, 1)[0]
+            generation_score = generation_best.fitness.values[0]
+            if generation_score + 1e-9 < best_score:
+                best = creator.DietIndividual(generation_best)
+                best.fitness.values = generation_best.fitness.values
+                best_score = generation_score
+                stagnation = 0
+            else:
+                stagnation += 1
+                if stagnation >= stagnation_limit:
+                    break
+
+        best_actual_positions = candidate_positions[numpy.asarray(best, dtype=int)]
+        return list(best_actual_positions), solve_lp(problem, best_actual_positions, cache)
+
+    candidate_pools = [min(MAX_GA_CANDIDATES, problem.nutrients.shape[0])]
+    if problem.nutrients.shape[0] > MAX_GA_CANDIDATES:
+        candidate_pools.append(min(256, problem.nutrients.shape[0]))
+    best_positions: List[int] = []
+    final_eval = BasketEvaluation(status="infeasible", objective=INFEASIBLE_FITNESS, amounts=None)
+
+    for pool_size in candidate_pools:
+        reduced_positions = _build_pruned_candidate_pool(problem, pool_size)
+        trial_positions, trial_eval = run_ga_over_positions(reduced_positions)
+        if trial_eval.objective < final_eval.objective:
+            best_positions = trial_positions
+            final_eval = trial_eval
+        if trial_eval.amounts is not None:
+            break
+
     if final_eval.amounts is None:
-        return SolveResult(solver="ga", food_ids=[], food_amounts=[], objective_value=INFEASIBLE_FITNESS, feasible=False, timings={}, eval_count=eval_count)
+        full_positions = numpy.arange(problem.nutrients.shape[0], dtype=int)
+        best_positions, final_eval = run_ga_over_positions(full_positions)
+
+    food_positions = list(_canonical_positions(best_positions))
+    if final_eval.amounts is None:
+        return SolveResult(food_ids=[], food_amounts=[], objective_value=INFEASIBLE_FITNESS, feasible=False, timings={}, eval_count=eval_count)
     return SolveResult(
-        solver="ga",
         food_ids=[int(problem.food_ids[pos]) for pos in food_positions],
         food_amounts=[float(round(value, 5)) for value in final_eval.amounts.tolist()],
         objective_value=float(final_eval.objective),
@@ -576,154 +663,3 @@ def solve_with_ga(problem: ProblemData) -> SolveResult:
         timings={},
         eval_count=eval_count,
     )
-
-
-def solve_with_greedy_local_search(problem: ProblemData) -> SolveResult:
-    cache: Dict[Tuple[int, ...], BasketEvaluation] = {}
-    relaxed_cache: Dict[Tuple[int, ...], float] = {}
-    eval_count = 0
-    shortlist = candidate_subset(problem, MAX_GREEDY_CANDIDATES)
-
-    def evaluate_positions(positions: Sequence[int]) -> BasketEvaluation:
-        nonlocal eval_count
-        eval_count += 1
-        return solve_lp(problem, positions, cache)
-
-    def partial_cost(positions: Sequence[int]) -> float:
-        nonlocal eval_count
-        eval_count += 1
-        return solve_relaxed_lp(problem, positions, relaxed_cache)
-
-    beam_width = 12
-    expansion_pool = shortlist[: min(64, len(shortlist))]
-    beam: List[List[int]] = [[int(position)] for position in expansion_pool[:beam_width]]
-    for _ in range(1, problem.nfoods):
-        expanded: List[Tuple[float, List[int]]] = []
-        seen = set()
-        for basket in beam:
-            for candidate in expansion_pool:
-                candidate = int(candidate)
-                if candidate in basket:
-                    continue
-                trial = basket + [candidate]
-                key = _canonical_positions(trial)
-                if key in seen:
-                    continue
-                seen.add(key)
-                expanded.append((partial_cost(trial), trial))
-        expanded.sort(key=lambda item: item[0])
-        beam = [basket for _, basket in expanded[:beam_width]]
-
-    best_positions: List[int] = []
-    best_eval = BasketEvaluation(status="infeasible", objective=INFEASIBLE_FITNESS, amounts=None)
-    for basket in beam:
-        basket_eval = evaluate_positions(basket)
-        if basket_eval.objective < best_eval.objective:
-            best_positions = basket
-            best_eval = basket_eval
-
-    if not best_positions:
-        best_positions = shortlist[: problem.nfoods].astype(int).tolist()
-        best_eval = evaluate_positions(best_positions)
-
-    local_pool = shortlist[: min(48, len(shortlist))]
-    improved = True
-    while improved:
-        improved = False
-        for index in range(len(best_positions)):
-            current_food = best_positions[index]
-            for candidate in local_pool:
-                candidate = int(candidate)
-                if candidate == current_food or candidate in best_positions:
-                    continue
-                trial = list(best_positions)
-                trial[index] = candidate
-                trial_eval = evaluate_positions(trial)
-                if trial_eval.objective + 1e-9 < best_eval.objective:
-                    best_positions = trial
-                    best_eval = trial_eval
-                    improved = True
-                    break
-            if improved:
-                break
-
-    if best_eval.amounts is None:
-        return SolveResult(solver="greedy", food_ids=[], food_amounts=[], objective_value=INFEASIBLE_FITNESS, feasible=False, timings={}, eval_count=eval_count)
-    food_positions = list(_canonical_positions(best_positions))
-    return SolveResult(
-        solver="greedy",
-        food_ids=[int(problem.food_ids[pos]) for pos in food_positions],
-        food_amounts=[float(round(value, 5)) for value in best_eval.amounts.tolist()],
-        objective_value=float(best_eval.objective),
-        feasible=True,
-        timings={},
-        eval_count=eval_count,
-    )
-
-
-def solve_with_milp(problem: ProblemData) -> SolveResult:
-    eval_count = 0
-    for candidate_limit in (MAX_MILP_CANDIDATES, 144, 192):
-        positions = candidate_subset(problem, candidate_limit)
-        subset = problem.nutrients[positions]
-        nfoods = len(positions)
-        x_count = nfoods
-        z_offset = x_count
-        total_vars = x_count + nfoods
-        bounds = _food_limit_upper_bounds(problem, positions)
-        eval_count += 1
-
-        c = numpy.concatenate((problem.objective_coeffs[positions], numpy.zeros(nfoods, dtype="float64")))
-        rows = []
-        rhs = []
-
-        rows.extend(numpy.hstack((subset.transpose(), numpy.zeros((subset.shape[1], nfoods), dtype="float64"))))
-        rhs.extend(problem.limt.tolist())
-        rows.extend(numpy.hstack((-subset.transpose(), numpy.zeros((subset.shape[1], nfoods), dtype="float64"))))
-        rhs.extend((-problem.reqd).tolist())
-
-        link_rows = numpy.zeros((nfoods, total_vars), dtype="float64")
-        for idx, bound in enumerate(bounds):
-            link_rows[idx, idx] = 1.0
-            link_rows[idx, z_offset + idx] = -float(bound)
-        rows.extend(link_rows)
-        rhs.extend([0.0] * nfoods)
-
-        nonnegative_rows = numpy.zeros((nfoods, total_vars), dtype="float64")
-        for idx in range(nfoods):
-            nonnegative_rows[idx, idx] = -1.0
-        rows.extend(nonnegative_rows)
-        rhs.extend([0.0] * nfoods)
-
-        cardinality_row = numpy.zeros((1, total_vars), dtype="float64")
-        cardinality_row[0, z_offset:] = 1.0
-        rows.extend(cardinality_row)
-        rhs.append(float(problem.nfoods))
-
-        g_matrix = matrix(numpy.asarray(rows, dtype="float64"))
-        h_vector = matrix(numpy.asarray(rhs, dtype="float64"))
-        status, solution = glpk.ilp(matrix(c), g_matrix, h_vector, B=set(range(z_offset, total_vars)))
-
-        if status not in {"optimal", "feasible", "undefined"} or solution is None:
-            continue
-
-        values = numpy.asarray(solution, dtype="float64").reshape(-1)
-        amounts = values[:x_count]
-        selected_mask = amounts > 1e-7
-        selected_positions = positions[selected_mask]
-        selected_amounts = amounts[selected_mask]
-        if len(selected_positions) == 0:
-            continue
-
-        objective_value = float(selected_amounts.dot(problem.objective_coeffs[selected_positions]))
-        return SolveResult(
-            solver="milp",
-            food_ids=[int(problem.food_ids[pos]) for pos in selected_positions.tolist()],
-            food_amounts=[float(round(value, 5)) for value in selected_amounts.tolist()],
-            objective_value=objective_value,
-            feasible=True,
-            timings={},
-            eval_count=eval_count,
-        )
-
-    return SolveResult(solver="milp", food_ids=[], food_amounts=[], objective_value=INFEASIBLE_FITNESS, feasible=False, timings={}, eval_count=eval_count)
