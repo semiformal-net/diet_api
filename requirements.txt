@@ -1,7 +1,8 @@
-# requirements
-numpy
-pandas
-Flask
-cvxopt
-deap
-gunicorn
+# Tested modern dependency set for Python 3.13.
+# Keep pandas below 3 until the data-loading path is explicitly audited for that release.
+numpy==2.4.2
+pandas==2.3.3
+Flask==3.1.3
+cvxopt==1.3.3
+deap==1.4.3
+gunicorn==25.1.0
